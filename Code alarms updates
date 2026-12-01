@@ -1,0 +1,232 @@
+#include <Esplora.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// Musical Note Frequencies (Hz)
+#define NOTE_E4  330
+#define NOTE_G4  392
+#define NOTE_A4  440
+#define NOTE_B4  494
+#define NOTE_C5  523
+#define NOTE_D5  587
+#define NOTE_E5  659
+#define NOTE_G5  784
+#define NOTE_A5  880
+#define NOTE_D6  1175
+#define REST     0
+
+// Pins
+const int RELAY_PIN = 11;       // TinkerKit OUT_A (Active-LOW Songle relay)
+const int REED_PIN  = 3;        // TinkerKit OUT_B (Wired to GND + Pin 3)
+const int TEMP_PIN  = 7;        // Top LCD header Pin 7 (DS18B20 Data)
+
+// Setup DS18B20
+OneWire oneWire(TEMP_PIN);
+DallasTemperature sensors(&oneWire);
+
+// Thresholds & Timing
+const unsigned long RUN_TIME = 10000UL; // 10 seconds (e.g., 7200000UL = 2 hours)
+const float MAX_TEMP_F = 110.0;         // High-temperature cutoff in Fahrenheit
+
+// Non-blocking temperature polling variables
+float currentTempF = 70.0;
+unsigned long lastTempRequest = 0;
+bool tempConversionPending = false;
+
+// Alarm States
+enum AlarmType {
+  ALARM_NONE,
+  ALARM_TIMER,
+  ALARM_DOOR,
+  ALARM_TEMP
+};
+
+bool timerRunning = false;
+AlarmType activeAlarm = ALARM_NONE;
+unsigned long startTime = 0;
+
+// =========================================================================
+// 1. TIMER DONE MELODY: "Curb Your Enthusiasm" Theme ("Frolic")
+// =========================================================================
+const int TIMER_MELODY[] = {
+  // Phrase 1
+  NOTE_G4, NOTE_C5, NOTE_E5, NOTE_D5, NOTE_C5, NOTE_A4, NOTE_G4, NOTE_A4, NOTE_C5,
+  NOTE_B4, NOTE_A4, NOTE_G4, NOTE_E4, NOTE_G4, REST,
+  // Phrase 2
+  NOTE_G4, NOTE_C5, NOTE_E5, NOTE_D5, NOTE_C5, NOTE_A4, NOTE_G4, NOTE_A4, NOTE_C5,
+  NOTE_D5, NOTE_E5, NOTE_D5, NOTE_B4, NOTE_C5, REST
+};
+// 12/8 swing timing (long-short-long-short feel)
+const int TIMER_DURATIONS[] = {
+  130, 260, 130, 260, 130, 260, 130, 260, 130,
+  260, 130, 260, 130, 480, 200,
+  130, 260, 130, 260, 130, 260, 130, 260, 130,
+  260, 130, 260, 130, 550, 1200 // 1.2-second pause before repeating
+};
+const int TIMER_NOTES = sizeof(TIMER_MELODY) / sizeof(TIMER_MELODY[0]);
+
+// =========================================================================
+// 2. DOOR OPEN ALARM: Slow "Ding-Dong" Doorbell Chime
+// =========================================================================
+const int DOOR_MELODY[]    = { NOTE_G5, NOTE_E5, REST };
+const int DOOR_DURATIONS[] = { 350,     650,     1200 };
+const int DOOR_NOTES       = sizeof(DOOR_MELODY) / sizeof(DOOR_MELODY[0]);
+
+// =========================================================================
+// 3. OVER-TEMPERATURE ALARM: Fast High-Pitched Emergency Siren
+// =========================================================================
+const int TEMP_MELODY[]    = { NOTE_A5, NOTE_D6, NOTE_A5, NOTE_D6, NOTE_A5, NOTE_D6, REST };
+const int TEMP_DURATIONS[] = { 90,      90,      90,      90,      90,      90,      250  };
+const int TEMP_NOTES       = sizeof(TEMP_MELODY) / sizeof(TEMP_MELODY[0]);
+
+int currentNote = 0;
+unsigned long noteStartTime = 0;
+
+void setup() {
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(REED_PIN, INPUT_PULLUP); // NC switch holds pin LOW when door is closed
+
+  digitalWrite(RELAY_PIN, HIGH);   // HIGH = Relay OFF
+  Esplora.writeRGB(255, 0, 0);     // Red LED = Ready / Off
+
+  // Initialize DS18B20 in non-blocking mode
+  sensors.begin();
+  sensors.setWaitForConversion(false);
+  sensors.requestTemperatures();
+  lastTempRequest = millis();
+  tempConversionPending = true;
+}
+
+void loop() {
+  // Update DS18B20 temperature without freezing the loop
+  updateTemperature();
+
+  // Read sensor states
+  bool doorOpen = (digitalRead(REED_PIN) == HIGH); // NC switch opens -> HIGH
+  bool overTemp = (currentTempF >= MAX_TEMP_F);
+
+  // 1. SAFETY CHECKS (Active whenever the lamp is running)
+  if (timerRunning) {
+    if (overTemp) {
+      triggerAlarm(ALARM_TEMP, 255, 0, 255);  // Cut power, Magenta LED, Siren
+    } else if (doorOpen) {
+      triggerAlarm(ALARM_DOOR, 255, 160, 0);  // Cut power, Yellow LED, Doorbell
+    }
+  }
+
+  // 2. START: Press Bottom Button (SWITCH_1)
+  if (Esplora.readButton(SWITCH_1) == LOW && !timerRunning && activeAlarm == ALARM_NONE) {
+    if (overTemp) {
+      triggerAlarm(ALARM_TEMP, 255, 0, 255);
+    } else if (doorOpen) {
+      triggerAlarm(ALARM_DOOR, 255, 160, 0);
+    } else {
+      timerRunning = true;
+      startTime = millis();
+      digitalWrite(RELAY_PIN, LOW);  // LOW turns Songle relay ON
+      Esplora.writeRGB(0, 255, 0);   // Green LED = Outlet ON
+      Esplora.tone(1000, 150);
+    }
+    delay(250); // Debounce
+  }
+
+  // 3. RESET / STOP: Press Left Button (SWITCH_2)
+  if (Esplora.readButton(SWITCH_2) == LOW) {
+    timerRunning = false;
+    activeAlarm = ALARM_NONE;
+    Esplora.noTone();
+    digitalWrite(RELAY_PIN, HIGH); // HIGH turns Songle relay OFF
+    Esplora.writeRGB(255, 0, 0);   // Red LED = Outlet OFF
+    Esplora.tone(400, 200);
+    delay(250); // Debounce
+  }
+
+  // 4. TIMER EXPIRED
+  if (timerRunning && (millis() - startTime >= RUN_TIME)) {
+    triggerAlarm(ALARM_TIMER, 255, 0, 0); // Cut power, Red LED, Curb theme
+  }
+
+  // 5. NON-BLOCKING ALARM LOOP
+  updateAlarmAudio();
+}
+
+void updateTemperature() {
+  unsigned long now = millis();
+
+  // Read the result 800ms after requesting it
+  if (tempConversionPending && (now - lastTempRequest >= 800)) {
+    float reading = sensors.getTempFByIndex(0);
+    // Ignore disconnected sensor error code (-196.6 F / DEVICE_DISCONNECTED_F)
+    if (reading > -100.0) {
+      currentTempF = reading;
+    }
+    tempConversionPending = false;
+  }
+
+  // Start a new conversion once every 1000ms
+  if (!tempConversionPending && (now - lastTempRequest >= 1000)) {
+    sensors.requestTemperatures();
+    lastTempRequest = now;
+    tempConversionPending = true;
+  }
+}
+
+void triggerAlarm(AlarmType type, byte r, byte g, byte b) {
+  timerRunning = false;
+  digitalWrite(RELAY_PIN, HIGH); // Immediately shut off power to lamp
+  Esplora.writeRGB(r, g, b);
+
+  activeAlarm = type;
+  currentNote = 0;
+  noteStartTime = millis();
+  playCurrentNote();
+}
+
+void updateAlarmAudio() {
+  if (activeAlarm == ALARM_NONE) return;
+
+  int noteDuration = 0;
+  int totalNotes = 0;
+
+  if (activeAlarm == ALARM_TIMER) {
+    noteDuration = TIMER_DURATIONS[currentNote];
+    totalNotes = TIMER_NOTES;
+  } else if (activeAlarm == ALARM_DOOR) {
+    noteDuration = DOOR_DURATIONS[currentNote];
+    totalNotes = DOOR_NOTES;
+  } else if (activeAlarm == ALARM_TEMP) {
+    noteDuration = TEMP_DURATIONS[currentNote];
+    totalNotes = TEMP_NOTES;
+  }
+
+  if (millis() - noteStartTime >= (unsigned long)(noteDuration + 35)) {
+    currentNote++;
+    if (currentNote >= totalNotes) {
+      currentNote = 0;
+    }
+    noteStartTime = millis();
+    playCurrentNote();
+  }
+}
+
+void playCurrentNote() {
+  int freq = REST;
+  int dur = 0;
+
+  if (activeAlarm == ALARM_TIMER) {
+    freq = TIMER_MELODY[currentNote];
+    dur = TIMER_DURATIONS[currentNote];
+  } else if (activeAlarm == ALARM_DOOR) {
+    freq = DOOR_MELODY[currentNote];
+    dur = DOOR_DURATIONS[currentNote];
+  } else if (activeAlarm == ALARM_TEMP) {
+    freq = TEMP_MELODY[currentNote];
+    dur = TEMP_DURATIONS[currentNote];
+  }
+
+  if (freq > 0) {
+    Esplora.tone(freq, dur);
+  } else {
+    Esplora.noTone();
+  }
+}
