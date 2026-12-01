@@ -1,7 +1,7 @@
 ## ⚠️ High-Voltage Safety Warning
 This design involves **120V AC mains electricity**, which carries a serious risk of electric shock, fire, or injury. Always disconnect the main power cord before opening the enclosure or servicing wiring, ensure all high-voltage connections are properly insulated inside a non-conductive project box, and maintain physical separation between AC mains wiring and low-voltage Arduino components.
 
-![Project Schematic]
+Project Schematic
 <img width="2480" height="1748" alt="image" src="https://github.com/user-attachments/assets/c25b93eb-9617-4adb-94b7-7b7bd85a34b2" />
 # Arduino Esplora Relay-Controlled AC Outlet Box
 
