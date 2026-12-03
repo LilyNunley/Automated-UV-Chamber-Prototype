@@ -113,7 +113,7 @@ void setup() {
 void loop() {
   updateTemperature();
 
-  bool doorOpen = (Esplora.readTinkerkitInputA() < 512);
+  bool doorOpen = (Esplora.readTinkerkitInputA() >= 512);
   bool overTemp = (currentTempF >= MAX_TEMP_F);
 
   // 1. SAFETY CHECKS
