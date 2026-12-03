@@ -1,0 +1,346 @@
+#include <Esplora.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <U8g2lib.h>
+
+// =========================================================================
+// DUAL OLED SETUP (Page-buffered _1_ mode = only 128 bytes RAM per screen)
+// =========================================================================
+// Screen 1: Cycle & Timer Progress (Top Header D7=SCL, D8=SDA)
+U8G2_SSD1306_128X64_NONAME_1_SW_I2C oledTimer(U8G2_R0, /* clock=*/ 7, /* data=*/ 8, /* reset=*/ U8X8_PIN_NONE);
+
+// Screen 2: Safety Interlocks & Alarms (Top Header D0=SCL, D1=SDA)
+U8G2_SSD1306_128X64_NONAME_1_SW_I2C oledAlarm(U8G2_R0, /* clock=*/ 0, /* data=*/ 1, /* reset=*/ U8X8_PIN_NONE);
+
+// Musical Note Frequencies (Hz)
+#define NOTE_E4  330
+#define NOTE_G4  392
+#define NOTE_A4  440
+#define NOTE_B4  494
+#define NOTE_C5  523
+#define NOTE_D5  587
+#define NOTE_E5  659
+#define NOTE_G5  784
+#define NOTE_A5  880
+#define NOTE_D6  1175
+#define REST     0
+
+// =========================================================================
+// PIN ASSIGNMENTS
+// =========================================================================
+const int RELAY_PIN = 11;  // TinkerKit OUT_A (Active-LOW Songle Relay)
+const int TEMP_PIN  = 3;   // TinkerKit OUT_B (DS18B20 Data)
+// Reed switch is on TinkerKit IN_A (read via Esplora.readTinkerkitInputA())
+
+// Setup DS18B20
+OneWire oneWire(TEMP_PIN);
+DallasTemperature sensors(&oneWire);
+
+// Thresholds & Timing
+const unsigned long RUN_TIME = 10000UL; // 10 seconds (e.g., 7200000UL = 2 hours)
+const float MAX_TEMP_F = 110.0;         // High-temperature cutoff in Fahrenheit
+
+// Non-blocking sensor & staggered display timers
+float currentTempF = 70.0;
+unsigned long lastTempRequest = 0;
+bool tempConversionPending = false;
+unsigned long lastDisplayUpdate = 0;
+bool updateTimerScreenNext = true;
+
+// Alarm States
+enum AlarmType {
+  ALARM_NONE,
+  ALARM_TIMER,
+  ALARM_DOOR,
+  ALARM_TEMP
+};
+
+bool timerRunning = false;
+AlarmType activeAlarm = ALARM_NONE;
+unsigned long startTime = 0;
+
+// =========================================================================
+// 1. TIMER DONE MELODY: "Curb Your Enthusiasm" Theme ("Frolic")
+// =========================================================================
+const int TIMER_MELODY[] = {
+  NOTE_G4, NOTE_C5, NOTE_E5, NOTE_D5, NOTE_C5, NOTE_A4, NOTE_G4, NOTE_A4, NOTE_C5,
+  NOTE_B4, NOTE_A4, NOTE_G4, NOTE_E4, NOTE_G4, REST,
+  NOTE_G4, NOTE_C5, NOTE_E5, NOTE_D5, NOTE_C5, NOTE_A4, NOTE_G4, NOTE_A4, NOTE_C5,
+  NOTE_D5, NOTE_E5, NOTE_D5, NOTE_B4, NOTE_C5, REST
+};
+const int TIMER_DURATIONS[] = {
+  130, 260, 130, 260, 130, 260, 130, 260, 130,
+  260, 130, 260, 130, 480, 200,
+  130, 260, 130, 260, 130, 260, 130, 260, 130,
+  260, 130, 260, 130, 550, 1200
+};
+const int TIMER_NOTES = sizeof(TIMER_MELODY) / sizeof(TIMER_MELODY[0]);
+
+// =========================================================================
+// 2. DOOR OPEN ALARM: Slow "Ding-Dong" Doorbell Chime
+// =========================================================================
+const int DOOR_MELODY[]    = { NOTE_G5, NOTE_E5, REST };
+const int DOOR_DURATIONS[] = { 350,     650,     1200 };
+const int DOOR_NOTES       = sizeof(DOOR_MELODY) / sizeof(DOOR_MELODY[0]);
+
+// =========================================================================
+// 3. OVER-TEMPERATURE ALARM: Fast High-Pitched Emergency Siren
+// =========================================================================
+const int TEMP_MELODY[]    = { NOTE_A5, NOTE_D6, NOTE_A5, NOTE_D6, NOTE_A5, NOTE_D6, REST };
+const int TEMP_DURATIONS[] = { 90,      90,      90,      90,      90,      90,      250  };
+const int TEMP_NOTES       = sizeof(TEMP_MELODY) / sizeof(TEMP_MELODY[0]);
+
+int currentNote = 0;
+unsigned long noteStartTime = 0;
+
+void setup() {
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, HIGH);   // HIGH = Relay OFF
+  Esplora.writeRGB(255, 0, 0);     // Red LED = Ready / Off
+
+  // Initialize both OLEDs
+  oledTimer.begin();
+  oledAlarm.begin();
+
+  // Initialize DS18B20 in non-blocking mode
+  sensors.begin();
+  sensors.setWaitForConversion(false);
+  sensors.requestTemperatures();
+  lastTempRequest = millis();
+  tempConversionPending = true;
+}
+
+void loop() {
+  updateTemperature();
+
+  bool doorOpen = (Esplora.readTinkerkitInputA() < 512);
+  bool overTemp = (currentTempF >= MAX_TEMP_F);
+
+  // 1. SAFETY CHECKS
+  if (timerRunning) {
+    if (overTemp) {
+      triggerAlarm(ALARM_TEMP, 255, 0, 255);
+    } else if (doorOpen) {
+      triggerAlarm(ALARM_DOOR, 255, 160, 0);
+    }
+  }
+
+  // 2. START: Bottom Button (SWITCH_1)
+  if (Esplora.readButton(SWITCH_1) == LOW && !timerRunning && activeAlarm == ALARM_NONE) {
+    if (overTemp) {
+      triggerAlarm(ALARM_TEMP, 255, 0, 255);
+    } else if (doorOpen) {
+      triggerAlarm(ALARM_DOOR, 255, 160, 0);
+    } else {
+      timerRunning = true;
+      startTime = millis();
+      digitalWrite(RELAY_PIN, LOW);  // Relay ON
+      Esplora.writeRGB(0, 255, 0);   // Green LED
+      Esplora.tone(1000, 150);
+    }
+    delay(250);
+  }
+
+  // 3. RESET / STOP: Left Button (SWITCH_2)
+  if (Esplora.readButton(SWITCH_2) == LOW) {
+    timerRunning = false;
+    activeAlarm = ALARM_NONE;
+    Esplora.noTone();
+    digitalWrite(RELAY_PIN, HIGH); // Relay OFF
+    Esplora.writeRGB(255, 0, 0);   // Red LED
+    Esplora.tone(400, 200);
+    delay(250);
+  }
+
+  // 4. TIMER EXPIRED
+  if (timerRunning && (millis() - startTime >= RUN_TIME)) {
+    triggerAlarm(ALARM_TIMER, 255, 0, 0);
+  }
+
+  // 5. NON-BLOCKING AUDIO & STAGGERED DUAL-OLED REFRESH
+  updateAlarmAudio();
+  updateDisplays(doorOpen);
+}
+
+void updateDisplays(bool doorOpen) {
+  unsigned long now = millis();
+  if (now - lastDisplayUpdate < 125) return; // Alternates screens every 125ms
+  lastDisplayUpdate = now;
+
+  if (updateTimerScreenNext) {
+    drawTimerScreen(now);
+  } else {
+    drawAlarmScreen(doorOpen);
+  }
+  updateTimerScreenNext = !updateTimerScreenNext;
+}
+
+// =========================================================================
+// SCREEN 1: CYCLE & TIMER PROGRESS
+// =========================================================================
+void drawTimerScreen(unsigned long now) {
+  unsigned long elapsed = timerRunning ? (now - startTime) : 0;
+  if (elapsed > RUN_TIME) elapsed = RUN_TIME;
+
+  unsigned long remSec = timerRunning ? (RUN_TIME - elapsed) / 1000 : (RUN_TIME / 1000);
+  if (activeAlarm == ALARM_TIMER) remSec = 0;
+
+  unsigned int mins = remSec / 60;
+  unsigned int secs = remSec % 60;
+  int barWidth = timerRunning ? (int)((elapsed * 124UL) / RUN_TIME) : (activeAlarm == ALARM_TIMER ? 124 : 0);
+
+  oledTimer.firstPage();
+  do {
+    // Header
+    oledTimer.setFont(u8g2_font_7x14B_tr);
+    oledTimer.setCursor(0, 12);
+    if (timerRunning) {
+      oledTimer.print("UV CYCLE RUNNING");
+    } else if (activeAlarm == ALARM_TIMER) {
+      oledTimer.print("CYCLE COMPLETE!");
+    } else if (activeAlarm != ALARM_NONE) {
+      oledTimer.print("CYCLE ABORTED");
+    } else {
+      oledTimer.print("UV CHAMBER READY");
+    }
+
+    // Large Countdown Readout
+    oledTimer.setFont(u8g2_font_logisoso22_tr);
+    oledTimer.setCursor(26, 42);
+    if (mins < 10) oledTimer.print("0");
+    oledTimer.print(mins);
+    oledTimer.print(":");
+    if (secs < 10) oledTimer.print("0");
+    oledTimer.print(secs);
+
+    // Visual Progress Bar
+    oledTimer.drawFrame(0, 50, 128, 12);
+    if (barWidth > 0) {
+      oledTimer.drawBox(2, 52, barWidth, 8);
+    }
+  } while (oledTimer.nextPage());
+}
+
+// =========================================================================
+// SCREEN 2: SAFETY INTERLOCKS & ALARMS
+// =========================================================================
+void drawAlarmScreen(bool doorOpen) {
+  oledAlarm.firstPage();
+  do {
+    // Header Banner
+    oledAlarm.setFont(u8g2_font_7x14B_tr);
+    oledAlarm.setCursor(0, 12);
+    if (activeAlarm == ALARM_TEMP) {
+      oledAlarm.print("TRIP: OVER TEMP!");
+    } else if (activeAlarm == ALARM_DOOR) {
+      oledAlarm.print("TRIP: DOOR OPEN!");
+    } else if (doorOpen || currentTempF >= MAX_TEMP_F) {
+      oledAlarm.print("INTERLOCK FAULT");
+    } else {
+      oledAlarm.print("INTERLOCKS: OK");
+    }
+
+    // Telemetry Readouts
+    oledAlarm.setFont(u8g2_font_6x12_tr);
+    oledAlarm.setCursor(0, 31);
+    oledAlarm.print("Temp: ");
+    oledAlarm.print(currentTempF, 1);
+    oledAlarm.print("F / ");
+    oledAlarm.print((int)MAX_TEMP_F);
+    oledAlarm.print("F");
+
+    oledAlarm.setCursor(0, 46);
+    oledAlarm.print("Door: ");
+    oledAlarm.print(doorOpen ? "OPEN (UNSAFE)" : "CLOSED (SAFE)");
+
+    // Operator Prompt
+    oledAlarm.setCursor(0, 61);
+    if (activeAlarm != ALARM_NONE) {
+      oledAlarm.print("Press LEFT to Reset");
+    } else if (doorOpen || currentTempF >= MAX_TEMP_F) {
+      oledAlarm.print("Clear Fault to Start");
+    } else if (timerRunning) {
+      oledAlarm.print("Relay: ENERGIZED");
+    } else {
+      oledAlarm.print("Press BOTTOM to Start");
+    }
+  } while (oledAlarm.nextPage());
+}
+
+void updateTemperature() {
+  unsigned long now = millis();
+
+  if (tempConversionPending && (now - lastTempRequest >= 800)) {
+    float reading = sensors.getTempFByIndex(0);
+    if (reading > -100.0) {
+      currentTempF = reading;
+    }
+    tempConversionPending = false;
+  }
+
+  if (!tempConversionPending && (now - lastTempRequest >= 1000)) {
+    sensors.requestTemperatures();
+    lastTempRequest = now;
+    tempConversionPending = true;
+  }
+}
+
+void triggerAlarm(AlarmType type, byte r, byte g, byte b) {
+  timerRunning = false;
+  digitalWrite(RELAY_PIN, HIGH);
+  Esplora.writeRGB(r, g, b);
+
+  activeAlarm = type;
+  currentNote = 0;
+  noteStartTime = millis();
+  playCurrentNote();
+}
+
+void updateAlarmAudio() {
+  if (activeAlarm == ALARM_NONE) return;
+
+  int noteDuration = 0;
+  int totalNotes = 0;
+
+  if (activeAlarm == ALARM_TIMER) {
+    noteDuration = TIMER_DURATIONS[currentNote];
+    totalNotes = TIMER_NOTES;
+  } else if (activeAlarm == ALARM_DOOR) {
+    noteDuration = DOOR_DURATIONS[currentNote];
+    totalNotes = DOOR_NOTES;
+  } else if (activeAlarm == ALARM_TEMP) {
+    noteDuration = TEMP_DURATIONS[currentNote];
+    totalNotes = TEMP_NOTES;
+  }
+
+  if (millis() - noteStartTime >= (unsigned long)(noteDuration + 35)) {
+    currentNote++;
+    if (currentNote >= totalNotes) {
+      currentNote = 0;
+    }
+    noteStartTime = millis();
+    playCurrentNote();
+  }
+}
+
+void playCurrentNote() {
+  int freq = REST;
+  int dur = 0;
+
+  if (activeAlarm == ALARM_TIMER) {
+    freq = TIMER_MELODY[currentNote];
+    dur = TIMER_DURATIONS[currentNote];
+  } else if (activeAlarm == ALARM_DOOR) {
+    freq = DOOR_MELODY[currentNote];
+    dur = DOOR_DURATIONS[currentNote];
+  } else if (activeAlarm == ALARM_TEMP) {
+    freq = TEMP_MELODY[currentNote];
+    dur = TEMP_DURATIONS[currentNote];
+  }
+
+  if (freq > 0) {
+    Esplora.tone(freq, dur);
+  } else {
+    Esplora.noTone();
+  }
+}
